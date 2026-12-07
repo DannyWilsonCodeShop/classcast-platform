@@ -1,5 +1,7 @@
 'use client';
 
+import { ReserveDateField, ReservingForNote, PickupDateHeader } from '@/components/study-hall/StudyHallDateFields';
+import { getTodayInSchoolTz, readSessionReserveDate, writeSessionReserveDate, formatLongDate } from '@/lib/studyHallDates';
 import React, { useState, useEffect } from 'react';
 import { InstructorRoute } from '@/components/auth/ProtectedRoute';
 import { useAuth } from '@/contexts/AuthContext';
@@ -35,11 +37,11 @@ export default function StudyHallPage() {
 
   // Pullout form state
   const [selectedStudent, setSelectedStudent] = useState<StudentResult | null>(null);
-  const [pulloutDate, setPulloutDate] = useState(() => {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return tomorrow.toISOString().split('T')[0];
-  });
+  // Reservation date starts empty. Remembered for this browser session only (sessionStorage).
+  const [pulloutDate, setPulloutDateState] = useState('');
+  const setPulloutDate = (v: string) => { setPulloutDateState(v); writeSessionReserveDate(v); };
+  useEffect(() => { setPulloutDateState(readSessionReserveDate()); }, []);
+  const [confirmation, setConfirmation] = useState('');
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -56,12 +58,7 @@ export default function StudyHallPage() {
   const setShowPickupRoster = (v: boolean) => setActiveTab(v ? 'pickup' : 'request');
   const [pickupPullouts, setPickupPullouts] = useState<any[]>([]);
   const [pickupLoading, setPickupLoading] = useState(false);
-  const [pickupDate, setPickupDate] = useState(() => {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return tomorrow.toISOString().split('T')[0];
-  });
-
+  const [pickupDate, setPickupDate] = useState(getTodayInSchoolTz());
   // Wizard state
   const [showWizard, setShowWizard] = useState(false);
   const [wizardStep, setWizardStep] = useState(1); // 1: name, 2: teachers, 3: roster
@@ -230,6 +227,7 @@ export default function StudyHallPage() {
       });
       const data = await res.json();
       if (data.success) {
+        setConfirmation(`${selectedStudent.name} reserved for ${formatLongDate(data.pullout?.pulloutDate || pulloutDate)}`);
         setSelectedStudent(null);
         setSearchQuery('');
         setReason('');
@@ -312,7 +310,7 @@ export default function StudyHallPage() {
               Request Pullout
             </button>
             <button
-              onClick={() => setActiveTab('pickup')}
+              onClick={() => { setPickupDate(getTodayInSchoolTz()); setActiveTab('pickup'); }}
               className={`flex-1 py-2.5 text-xs font-bold text-center transition-colors relative ${activeTab === 'pickup' ? 'text-[#0065a3] border-b-2 border-[#0065a3]' : 'text-gray-400'}`}
             >
               Today&apos;s List
@@ -386,13 +384,7 @@ export default function StudyHallPage() {
             {/* Date picker */}
             <div className="grid grid-cols-2 gap-3 mb-3">
               <div>
-                <label className="block text-[10px] font-medium text-gray-600 mb-1">Pullout Date</label>
-                <input
-                  type="date"
-                  value={pulloutDate}
-                  onChange={(e) => setPulloutDate(e.target.value)}
-                  className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm focus:ring-1 focus:ring-[#0065a3]"
-                />
+                <ReserveDateField value={pulloutDate} onChange={setPulloutDate} id="studyhall-instructor-reserve-date" />
               </div>
               <div>
                 <label className="block text-[10px] font-medium text-gray-600 mb-1">Reason (optional)</label>
@@ -406,10 +398,14 @@ export default function StudyHallPage() {
               </div>
             </div>
 
+            {confirmation && (
+              <div className="mb-2 p-2.5 bg-green-50 border border-green-200 rounded-xl text-xs text-green-700 text-center font-medium" role="status">✓ {confirmation}</div>
+            )}
             {/* Submit button */}
+            <ReservingForNote date={pulloutDate} />
             <button
               onClick={handleSubmit}
-              disabled={!selectedStudent || submitting}
+              disabled={!selectedStudent || !pulloutDate || submitting}
               className="w-full py-2.5 bg-[#0065a3] text-white rounded-xl text-sm font-bold disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {submitting ? 'Adding...' : 'Add to Pullout List'}
@@ -429,7 +425,7 @@ export default function StudyHallPage() {
                 {sortedDates.map(date => (
                   <div key={date}>
                     <p className="text-[10px] font-bold text-gray-500 uppercase mb-2">
-                      {new Date(date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}
+                      {formatLongDate(date)}
                     </p>
                     <div className="space-y-1.5">
                       {requestsByDate[date].map(req => (
@@ -460,25 +456,11 @@ export default function StudyHallPage() {
           ) : (
             /* ===== TODAY'S LIST TAB ===== */
             <div>
-              <div className="text-center mb-4">
-                <h2 className="text-lg font-bold text-[#0065a3]">Today&apos;s Pickup List</h2>
-                <p className="text-[11px] text-gray-500 mt-0.5">
-                  {new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}
-                </p>
+              <div className="text-center mb-2">
+                <h2 className="text-sm font-bold text-gray-600">Pickup List</h2>
               </div>
-
-              {/* Date filter */}
-              <div className="flex items-center gap-2 mb-4">
-                <label className="text-[10px] font-medium text-gray-600">Date:</label>
-                <input
-                  type="date"
-                  value={pickupDate}
-                  onChange={(e) => setPickupDate(e.target.value)}
-                  className="px-2.5 py-1.5 border border-gray-200 rounded-lg text-xs focus:ring-1 focus:ring-[#0065a3]"
-                />
-                <span className="text-[10px] text-gray-400">{pickupPullouts.length} students</span>
-              </div>
-
+              <PickupDateHeader date={pickupDate} onChange={setPickupDate} idPrefix="studyhall-instructor-pickup" />
+              <p className="text-[11px] text-gray-500 text-center mb-4">{pickupPullouts.length} students</p>
               {pickupLoading ? (
                 <p className="text-xs text-gray-400 text-center py-4">Loading...</p>
               ) : pickupPullouts.length === 0 ? (

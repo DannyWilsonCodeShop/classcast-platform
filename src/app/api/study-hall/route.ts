@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { isValidDateStr, ensureSchoolDay, stepSchoolDay } from '@/lib/studyHallDates';
 import { DynamoDBDocumentClient, PutCommand, ScanCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 
 const client = new DynamoDBClient({ region: 'us-east-1' });
@@ -78,33 +79,20 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// Get the next school day (skips weekends)
-function getNextSchoolDay(dateStr: string): string {
-  const date = new Date(dateStr + 'T12:00:00');
-  date.setDate(date.getDate() + 1);
-  // Skip Saturday (6) and Sunday (0)
-  while (date.getDay() === 0 || date.getDay() === 6) {
-    date.setDate(date.getDate() + 1);
-  }
-  return date.toISOString().split('T')[0];
-}
-
-// Ensure the default pullout date is a school day (not weekend)
-function ensureSchoolDay(dateStr: string): string {
-  const date = new Date(dateStr + 'T12:00:00');
-  while (date.getDay() === 0 || date.getDay() === 6) {
-    date.setDate(date.getDate() + 1);
-  }
-  return date.toISOString().split('T')[0];
-}
-
 // POST: Create a pullout request
 export async function POST(request: NextRequest) {
   try {
     const { studentName, studentId, pulloutDate, requestedBy, requestedByName, reason, teamId } = await request.json();
 
-    if (!studentName || !pulloutDate || !requestedBy) {
-      return NextResponse.json({ success: false, error: 'studentName, pulloutDate, and requestedBy are required' }, { status: 400 });
+    if (!studentName || !requestedBy) {
+      return NextResponse.json({ success: false, error: 'studentName and requestedBy are required' }, { status: 400 });
+    }
+    // No default date: the teacher must choose one (YYYY-MM-DD).
+    if (!pulloutDate) {
+      return NextResponse.json({ success: false, error: 'pulloutDate is required. Choose the date you want to pull students out.' }, { status: 400 });
+    }
+    if (!isValidDateStr(pulloutDate)) {
+      return NextResponse.json({ success: false, error: 'pulloutDate must be a valid date in YYYY-MM-DD format' }, { status: 400 });
     }
 
     // Ensure the requested date is a school day
@@ -125,7 +113,7 @@ export async function POST(request: NextRequest) {
     if (existingResult.Items && existingResult.Items.length > 0) {
       // Student already requested — bump to next school day
       originalDate = effectiveDate;
-      effectiveDate = getNextSchoolDay(effectiveDate);
+      effectiveDate = stepSchoolDay(effectiveDate, 1);
       bumped = true;
     }
 

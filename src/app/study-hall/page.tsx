@@ -3,6 +3,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useTransitionRouter as useRouter } from '@/hooks/useTransitionRouter';
 import { TestTrackerCalendar } from '@/components/study-hall/TestTrackerCalendar';
+import { ReserveDateField, ReservingForNote, PickupDateHeader } from '@/components/study-hall/StudyHallDateFields';
+import { getTodayInSchoolTz, readSessionReserveDate, writeSessionReserveDate, formatShortDate, formatLongDate } from '@/lib/studyHallDates';
 import { GRADES, gradeLabel, DEFAULT_GRADE, teachersForGrade, isValidTeacherForGrade } from '@/lib/studyHallTeachers';
 
 interface StudentResult {
@@ -22,10 +24,6 @@ interface PulloutEntry {
   status: string;
 }
 
-function getTodayStr() {
-  return new Date().toISOString().split('T')[0];
-}
-
 export default function PublicStudyHallPage() {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<'request' | 'today' | 'tests'>('request');
@@ -34,14 +32,9 @@ export default function PublicStudyHallPage() {
   const [searching, setSearching] = useState(false);
   const [selectedStudent, setSelectedStudent] = useState<StudentResult | null>(null);
   const [customStudentName, setCustomStudentName] = useState('');
-  const [pulloutDate, setPulloutDate] = useState(() => {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    while (tomorrow.getDay() === 0 || tomorrow.getDay() === 6) {
-      tomorrow.setDate(tomorrow.getDate() + 1);
-    }
-    return tomorrow.toISOString().split('T')[0];
-  });
+  // Reservation date starts empty. Remembered for this browser session only (sessionStorage).
+  const [pulloutDate, setPulloutDateState] = useState('');
+  const setPulloutDate = (v: string) => { setPulloutDateState(v); writeSessionReserveDate(v); };
   const [grade, setGrade] = useState<string>(DEFAULT_GRADE);
   const [teacherName, setTeacherName] = useState('');
   const [customTeacher, setCustomTeacher] = useState('');
@@ -52,14 +45,17 @@ export default function PublicStudyHallPage() {
   const [bulkCount, setBulkCount] = useState(0);
   // Multi-select "chips": students queued to be added together (like an email To: field)
   const [selectedStudents, setSelectedStudents] = useState<StudentResult[]>([]);
+  const [lastReservedDate, setLastReservedDate] = useState('');
   const [bumpedMessage, setBumpedMessage] = useState('');
   const [myRequests, setMyRequests] = useState<Array<{ studentName: string; pulloutDate: string }>>([]);
 
   // Today's list state
   const [todayList, setTodayList] = useState<PulloutEntry[]>([]);
   const [loadingToday, setLoadingToday] = useState(false);
-  const [viewDate, setViewDate] = useState(getTodayStr());
+  const [viewDate, setViewDate] = useState(getTodayInSchoolTz());
 
+  // Restore the reservation date picked earlier in this session (if any)
+  useEffect(() => { setPulloutDateState(readSessionReserveDate()); }, []);
   // Load last selected grade + teacher from localStorage (per device)
   useEffect(() => {
     const savedGrade = localStorage.getItem('classcast_studyhall_grade');
@@ -196,6 +192,7 @@ export default function PublicStudyHallPage() {
       if (result.success) {
         added++;
         setBulkCount(added);
+        setLastReservedDate(result.effectiveDate || pulloutDate);
         setMyRequests(prev => [...prev, { studentName: name, pulloutDate: result.effectiveDate || pulloutDate }]);
         if (result.bumped && result.message) {
           bumpedNames.push(name);
@@ -241,6 +238,7 @@ export default function PublicStudyHallPage() {
       try {
         const result = await submitSingleStudent(names[0]);
         if (result.success) {
+          setLastReservedDate(result.effectiveDate || pulloutDate);
           setMyRequests(prev => [...prev, { studentName: names[0], pulloutDate: result.effectiveDate || pulloutDate }]);
           setSelectedStudent(null);
           setSelectedStudents([]);
@@ -266,6 +264,7 @@ export default function PublicStudyHallPage() {
       if (result.success) {
         added++;
         setBulkCount(added);
+        setLastReservedDate(result.effectiveDate || pulloutDate);
         setMyRequests(prev => [...prev, { studentName: name, pulloutDate: result.effectiveDate || pulloutDate }]);
         if (result.bumped && result.message) bumpedNames.push(name);
       }
@@ -345,7 +344,7 @@ export default function PublicStudyHallPage() {
           Request Pullout
         </button>
         <button
-          onClick={() => { setActiveTab('today'); setTodayRefreshKey(k => k + 1); }}
+          onClick={() => { setViewDate(getTodayInSchoolTz()); setActiveTab('today'); setTodayRefreshKey(k => k + 1); }}
           className={`flex-1 py-3 text-xs font-bold text-center transition-colors relative ${activeTab === 'today' ? 'text-[#0065a3] border-b-2 border-[#0065a3]' : 'text-gray-400'}`}
         >
           Today&apos;s List{todayList.length > 0 && <span className="ml-1 bg-[#0065a3] text-white text-[9px] px-1.5 py-0.5 rounded-full">{todayList.length}</span>}
@@ -370,7 +369,7 @@ export default function PublicStudyHallPage() {
 
             {success && (
               <div className="mb-4 p-3 bg-green-50 border border-green-200 rounded-xl text-xs text-green-700 text-center font-medium animate-pulse">
-                {bulkCount > 1 ? `✓ ${bulkCount} students added` : '✓ Student added to pullout list'}
+                {bulkCount > 1 ? `✓ ${bulkCount} students added` : '✓ Student added to pullout list'}{lastReservedDate ? ` for ${formatLongDate(lastReservedDate)}` : ''}
               </div>
             )}
 
@@ -489,9 +488,7 @@ export default function PublicStudyHallPage() {
 
               <div className="space-y-3 mb-3">
                 <div>
-                  <label className="block text-[10px] font-medium text-gray-600 mb-1">Date</label>
-                  <input type="date" value={pulloutDate} onChange={(e) => setPulloutDate(e.target.value)}
-                    className="w-full max-w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm focus:ring-1 focus:ring-[#0065a3] bg-white box-border" />
+                  <ReserveDateField value={pulloutDate} onChange={setPulloutDate} />
                 </div>
                 <div>
                   <label className="block text-[10px] font-medium text-gray-600 mb-1">Reason (optional)</label>
@@ -508,10 +505,13 @@ export default function PublicStudyHallPage() {
                 const total = commaCount || (chipCount + typedCounts);
                 const hasTeacher = !!getEffectiveTeacher();
                 return (
-                  <button onClick={handleSubmit} disabled={total === 0 || !hasTeacher || submitting || bulkAdding}
+                  <>
+                  <ReservingForNote date={pulloutDate} />
+                  <button onClick={handleSubmit} disabled={total === 0 || !hasTeacher || !pulloutDate || submitting || bulkAdding}
                     className="w-full py-3 bg-[#0065a3] text-white rounded-xl text-sm font-bold disabled:opacity-50 active:scale-[0.98] transition-transform">
                     {bulkAdding ? `Adding... (${bulkCount})` : submitting ? 'Adding...' : total > 1 ? `Add ${total} Students to Pullout List` : 'Add to Pullout List'}
                   </button>
+                  </>
                 );
               })()}
             </div>
@@ -530,7 +530,7 @@ export default function PublicStudyHallPage() {
                         <span className="text-[9px] text-[#0065a3] font-bold">{req.studentName.charAt(0)}</span>
                       </div>
                       <span className="text-xs text-gray-700 flex-1 truncate">{req.studentName}</span>
-                      <span className="text-[10px] text-gray-400">{new Date(req.pulloutDate + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span>
+                      <span className="text-[10px] text-gray-400">{formatShortDate(req.pulloutDate)}</span>
                     </div>
                   ))}
                 </div>
@@ -544,45 +544,8 @@ export default function PublicStudyHallPage() {
           <div className="max-w-md mx-auto px-4 py-5">
             <div className="text-center mb-4">
               <h1 className="text-lg font-bold text-stone-900" style={{ fontFamily: 'var(--font-fredoka), Fredoka, sans-serif' }}>Today&apos;s List</h1>
-              {/* Date navigation */}
-              <div className="flex items-center justify-center gap-3 mt-2">
-                <button
-                  onClick={() => {
-                    const d = new Date(viewDate + 'T12:00:00');
-                    d.setDate(d.getDate() - 1);
-                    // Skip weekends going backward
-                    while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1);
-                    setViewDate(d.toISOString().split('T')[0]);
-                  }}
-                  className="w-8 h-8 flex items-center justify-center rounded-full bg-gray-100 text-gray-600 active:bg-gray-200"
-                >
-                  ‹
-                </button>
-                <div className="text-center min-w-[140px]">
-                  <p className="text-xs font-medium text-gray-700">
-                    {viewDate === getTodayStr() ? 'Today' : new Date(viewDate + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}
-                  </p>
-                  {viewDate !== getTodayStr() && (
-                    <button onClick={() => setViewDate(getTodayStr())} className="text-[9px] text-[#0065a3] font-medium mt-0.5">
-                      Back to Today
-                    </button>
-                  )}
-                </div>
-                <button
-                  onClick={() => {
-                    const d = new Date(viewDate + 'T12:00:00');
-                    d.setDate(d.getDate() + 1);
-                    // Skip weekends going forward
-                    while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
-                    setViewDate(d.toISOString().split('T')[0]);
-                  }}
-                  className="w-8 h-8 flex items-center justify-center rounded-full bg-gray-100 text-gray-600 active:bg-gray-200"
-                >
-                  ›
-                </button>
-              </div>
             </div>
-
+            <PickupDateHeader date={viewDate} onChange={setViewDate} idPrefix="studyhall-public-pickup" />
             {loadingToday ? (
               <div className="flex justify-center py-10">
                 <div className="w-6 h-6 border-2 border-[#0065a3] border-t-transparent rounded-full animate-spin" />
@@ -592,7 +555,7 @@ export default function PublicStudyHallPage() {
                 <div className="w-12 h-12 bg-gray-100 rounded-full flex items-center justify-center mx-auto mb-3">
                   <span className="text-xl">📋</span>
                 </div>
-                <p className="text-sm text-gray-500">No students on the pullout list for {viewDate === getTodayStr() ? 'today' : new Date(viewDate + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</p>
+                <p className="text-sm text-gray-500">No students on the pullout list for {viewDate === getTodayInSchoolTz() ? 'today' : formatLongDate(viewDate)}</p>
                 <button onClick={() => setActiveTab('request')} className="mt-3 text-xs text-[#0065a3] font-medium">
                   + Add a student
                 </button>

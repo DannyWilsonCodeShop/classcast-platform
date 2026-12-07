@@ -1,5 +1,6 @@
 'use client';
 
+import { getTodayInSchoolTz } from '@/lib/studyHallDates';
 import React, { useState, useEffect, useRef } from 'react';
 import { InstructorRoute } from '@/components/auth/ProtectedRoute';
 import { useAuth } from '@/contexts/AuthContext';
@@ -52,13 +53,8 @@ export default function StudyHallAdminPage() {
   const [addingMember, setAddingMember] = useState(false);
   const [addMemberResult, setAddMemberResult] = useState('');
 
-  // Date filter - default to tomorrow
-  const [filterDate, setFilterDate] = useState(() => {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return tomorrow.toISOString().split('T')[0];
-  });
-
+  // Date filter - defaults to today (school time zone)
+  const [filterDate, setFilterDate] = useState(getTodayInSchoolTz());
   // Fetch pullouts for the selected date (filtered by team)
   useEffect(() => {
     fetchPullouts();

@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { GRADES, gradeLabel, DEFAULT_GRADE, teachersForGrade, isValidTeacherForGrade, GRADE_TEACHERS } from '@/lib/studyHallTeachers';
+import { getTodayInSchoolTz } from '@/lib/studyHallDates';
 
 interface TestEntry {
   entryId: string;
@@ -267,7 +268,7 @@ export function TestTrackerCalendar() {
   // Render calendar grid
   const daysInMonth = getDaysInMonth(currentMonth.year, currentMonth.month);
   const firstDay = getFirstDayOfMonth(currentMonth.year, currentMonth.month);
-  const today = new Date().toISOString().split('T')[0];
+  const today = getTodayInSchoolTz();
 
   return (
     <div className="max-w-md mx-auto px-4 py-5">
