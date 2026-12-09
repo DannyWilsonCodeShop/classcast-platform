@@ -42,6 +42,7 @@ export default function StudyHallPage() {
   const setPulloutDate = (v: string) => { setPulloutDateState(v); writeSessionReserveDate(v); };
   useEffect(() => { setPulloutDateState(readSessionReserveDate()); }, []);
   const [confirmation, setConfirmation] = useState('');
+  const [conflictMessage, setConflictMessage] = useState('');
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -211,6 +212,8 @@ export default function StudyHallPage() {
   const handleSubmit = async () => {
     if (!selectedStudent || !pulloutDate || !user?.id) return;
     setSubmitting(true);
+    setConflictMessage('');
+    setConfirmation('');
     try {
       const res = await fetch('/api/study-hall', {
         method: 'POST',
@@ -226,7 +229,12 @@ export default function StudyHallPage() {
         }),
       });
       const data = await res.json();
-      if (data.success) {
+      if (!data.success) {
+        // Persistent banner naming the teacher and date; refresh so the list shows the truth.
+        setConflictMessage(data.error || 'Could not add this student.');
+        fetchMyRequests();
+      } else {
+        if (data.bumped && data.message) setConflictMessage(data.message);
         setConfirmation(`${selectedStudent.name} reserved for ${formatLongDate(data.pullout?.pulloutDate || pulloutDate)}`);
         setSelectedStudent(null);
         setSearchQuery('');
@@ -398,6 +406,12 @@ export default function StudyHallPage() {
               </div>
             </div>
 
+            {conflictMessage && (
+              <div role="alert" className="mb-2 p-3 bg-amber-50 border border-amber-300 rounded-xl text-sm text-amber-900 text-center font-semibold">
+                ⚠ {conflictMessage}
+                <button type="button" onClick={() => setConflictMessage('')} className="ml-2 underline text-xs font-medium">Dismiss</button>
+              </div>
+            )}
             {confirmation && (
               <div className="mb-2 p-2.5 bg-green-50 border border-green-200 rounded-xl text-xs text-green-700 text-center font-medium" role="status">✓ {confirmation}</div>
             )}

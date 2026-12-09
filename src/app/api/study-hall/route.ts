@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { isValidDateStr, ensureSchoolDay, stepSchoolDay } from '@/lib/studyHallDates';
-import { DynamoDBDocumentClient, PutCommand, ScanCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
+import { isValidDateStr } from '@/lib/studyHallDates';
+import { createReservation, updateReservation, deleteReservation, isLockId, LOCK_PREFIX } from '@/lib/studyHallReservations';
+import { DynamoDBDocumentClient, ScanCommand } from '@aws-sdk/lib-dynamodb';
 
 const client = new DynamoDBClient({ region: 'us-east-1' });
 const docClient = DynamoDBDocumentClient.from(client);
@@ -18,29 +19,36 @@ export async function GET(request: NextRequest) {
     const requestedBy = searchParams.get('requestedBy'); // instructor userId
     const teamId = searchParams.get('teamId'); // filter by team
 
-    let filterExpression = '';
-    const expressionValues: any = {};
+    // Lock items (one per student per date, see studyHallReservations.ts) share this table: never list them.
+    let filterExpression = 'NOT begins_with(pulloutId, :lock)';
+    const expressionValues: any = { ':lock': LOCK_PREFIX };
 
     if (date) {
-      filterExpression = 'pulloutDate = :date';
+      filterExpression = `${filterExpression} AND pulloutDate = :date`;
       expressionValues[':date'] = date;
     }
     if (requestedBy) {
-      filterExpression = filterExpression ? `${filterExpression} AND requestedBy = :requestedBy` : 'requestedBy = :requestedBy';
+      filterExpression = `${filterExpression} AND requestedBy = :requestedBy`;
       expressionValues[':requestedBy'] = requestedBy;
     }
     if (teamId) {
-      filterExpression = filterExpression ? `${filterExpression} AND teamId = :teamId` : 'teamId = :teamId';
+      filterExpression = `${filterExpression} AND teamId = :teamId`;
       expressionValues[':teamId'] = teamId;
     }
 
-    const params: any = { TableName: PULLOUTS_TABLE };
-    if (filterExpression) {
-      params.FilterExpression = filterExpression;
-      params.ExpressionAttributeValues = expressionValues;
-    }
-
-    const result = await docClient.send(new ScanCommand(params));
+    const pulloutItems: any[] = [];
+    let startKey: Record<string, any> | undefined;
+    do {
+      const page: any = await docClient.send(new ScanCommand({
+        TableName: PULLOUTS_TABLE,
+        FilterExpression: filterExpression,
+        ExpressionAttributeValues: expressionValues,
+        ExclusiveStartKey: startKey,
+      }));
+      pulloutItems.push(...(page.Items || []));
+      startKey = page.LastEvaluatedKey;
+    } while (startKey);
+    const result = { Items: pulloutItems.filter(i => !isLockId(i.pulloutId)) };
 
     // Enrich with roster data (homeroom, study hall teacher)
     const rosterResult = await docClient.send(new ScanCommand({ TableName: ROSTER_TABLE }));
@@ -95,51 +103,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'pulloutDate must be a valid date in YYYY-MM-DD format' }, { status: 400 });
     }
 
-    // Ensure the requested date is a school day
-    let effectiveDate = ensureSchoolDay(pulloutDate);
-    let bumped = false;
-    let originalDate = effectiveDate;
-
-    // Check if this student is already requested for the effective date
-    const existingResult = await docClient.send(new ScanCommand({
-      TableName: PULLOUTS_TABLE,
-      FilterExpression: 'pulloutDate = :date AND studentName = :name',
-      ExpressionAttributeValues: {
-        ':date': effectiveDate,
-        ':name': studentName,
-      },
-    }));
-
-    if (existingResult.Items && existingResult.Items.length > 0) {
-      // Student already requested — bump to next school day
-      originalDate = effectiveDate;
-      effectiveDate = stepSchoolDay(effectiveDate, 1);
-      bumped = true;
+    // One reservation per student per date across all teachers: checked and written atomically.
+    const result = await createReservation(docClient, { studentName, studentId, pulloutDate, requestedBy, requestedByName, reason, teamId });
+    if (!result.ok) {
+      return NextResponse.json({ success: false, error: result.message, conflicts: result.conflicts, conflict: result.conflicts[result.conflicts.length - 1] }, { status: 409 });
     }
-
-    const pullout = {
-      pulloutId: `po_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-      studentName,
-      studentId: studentId || '',
-      pulloutDate: effectiveDate,
-      requestedBy,
-      requestedByName: requestedByName || '',
-      reason: reason || '',
-      teamId: teamId || '',
-      status: 'pending',
-      createdAt: new Date().toISOString(),
-    };
-
-    await docClient.send(new PutCommand({ TableName: PULLOUTS_TABLE, Item: pullout }));
-
     return NextResponse.json({
       success: true,
-      pullout,
-      bumped,
-      originalDate: bumped ? originalDate : undefined,
-      message: bumped
-        ? `${studentName} was already requested for ${originalDate}. Reserved for the next school day (${effectiveDate}) instead.`
-        : undefined,
+      pullout: result.pullout,
+      bumped: result.bumped,
+      originalDate: result.originalDate,
+      conflicts: result.conflicts,
+      message: result.message,
     }, { status: 201 });
   } catch (error) {
     console.error('Error creating pullout:', error);
@@ -147,18 +122,39 @@ export async function POST(request: NextRequest) {
   }
 }
 
-// DELETE: Remove a pullout request
+// PUT: Edit a pullout (change date and/or student). Same one-per-student-per-day rule; conflicts are blocked with 409.
+export async function PUT(request: NextRequest) {
+  try {
+    const { pulloutId, pulloutDate, studentName, studentId } = await request.json();
+    if (!pulloutId) {
+      return NextResponse.json({ success: false, error: 'pulloutId is required' }, { status: 400 });
+    }
+    if (pulloutDate !== undefined && !isValidDateStr(pulloutDate)) {
+      return NextResponse.json({ success: false, error: 'pulloutDate must be a valid date in YYYY-MM-DD format' }, { status: 400 });
+    }
+    if (studentName !== undefined && !String(studentName).trim()) {
+      return NextResponse.json({ success: false, error: 'studentName cannot be empty' }, { status: 400 });
+    }
+    const result = await updateReservation(docClient, { pulloutId, pulloutDate, studentName, studentId });
+    if (!result.ok) {
+      return NextResponse.json({ success: false, error: result.message, conflict: result.conflict }, { status: result.notFound ? 404 : 409 });
+    }
+    return NextResponse.json({ success: true, pullout: result.pullout });
+  } catch (error) {
+    console.error('Error updating pullout:', error);
+    return NextResponse.json({ success: false, error: 'Failed to update pullout' }, { status: 500 });
+  }
+}
+
+// DELETE: Remove a pullout request (and release its per-student-per-date lock)
 export async function DELETE(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const pulloutId = searchParams.get('pulloutId');
-
     if (!pulloutId) {
       return NextResponse.json({ success: false, error: 'pulloutId is required' }, { status: 400 });
     }
-
-    await docClient.send(new DeleteCommand({ TableName: PULLOUTS_TABLE, Key: { pulloutId } }));
-
+    await deleteReservation(docClient, pulloutId);
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('Error deleting pullout:', error);

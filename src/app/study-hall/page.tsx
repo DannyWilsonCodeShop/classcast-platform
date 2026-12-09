@@ -147,7 +147,7 @@ export default function PublicStudyHallPage() {
     setSelectedStudents(prev => prev.filter(s => s.name !== name));
   };
 
-  const submitSingleStudent = useCallback(async (studentName: string): Promise<{ success: boolean; bumped?: boolean; message?: string; effectiveDate?: string }> => {
+  const submitSingleStudent = useCallback(async (studentName: string): Promise<{ success: boolean; bumped?: boolean; message?: string; error?: string; effectiveDate?: string }> => {
     const teacher = getEffectiveTeacher();
     if (!studentName || !pulloutDate || !teacher) return { success: false };
     try {
@@ -168,6 +168,7 @@ export default function PublicStudyHallPage() {
         success: data.success,
         bumped: data.bumped,
         message: data.message,
+        error: data.error,
         effectiveDate: data.pullout?.pulloutDate,
       };
     } catch { return { success: false }; }
@@ -186,6 +187,7 @@ export default function PublicStudyHallPage() {
     setBumpedMessage('');
     let added = 0;
     const bumpedNames: string[] = [];
+    const conflictNotes: string[] = [];
 
     for (const name of names) {
       const result = await submitSingleStudent(name);
@@ -196,7 +198,10 @@ export default function PublicStudyHallPage() {
         setMyRequests(prev => [...prev, { studentName: name, pulloutDate: result.effectiveDate || pulloutDate }]);
         if (result.bumped && result.message) {
           bumpedNames.push(name);
+          conflictNotes.push(result.message);
         }
+      } else if (result.error) {
+        conflictNotes.push(result.error);
       }
     }
 
@@ -204,8 +209,8 @@ export default function PublicStudyHallPage() {
     setSearchQuery('');
     setCustomStudentName('');
     setSuccess(true);
-    if (bumpedNames.length > 0) {
-      setBumpedMessage(`${bumpedNames.join(', ')} already requested — moved to next school day.`);
+    if (conflictNotes.length > 0) {
+      setBumpedMessage(conflictNotes.join(' '));
     }
     setTimeout(() => setSuccess(false), 3000);
     setTodayRefreshKey(k => k + 1);
@@ -248,6 +253,10 @@ export default function PublicStudyHallPage() {
           if (result.bumped && result.message) setBumpedMessage(result.message);
           setTimeout(() => setSuccess(false), 2000);
           setTodayRefreshKey(k => k + 1);
+        } else if (result.error) {
+          // Persistent banner (not a toast) naming the teacher and date; refresh the list to show the truth.
+          setBumpedMessage(result.error);
+          setTodayRefreshKey(k => k + 1);
         }
       } finally { setSubmitting(false); }
       return;
@@ -259,6 +268,7 @@ export default function PublicStudyHallPage() {
     setBumpedMessage('');
     let added = 0;
     const bumpedNames: string[] = [];
+    const conflictNotes: string[] = [];
     for (const name of names) {
       const result = await submitSingleStudent(name);
       if (result.success) {
@@ -266,7 +276,12 @@ export default function PublicStudyHallPage() {
         setBulkCount(added);
         setLastReservedDate(result.effectiveDate || pulloutDate);
         setMyRequests(prev => [...prev, { studentName: name, pulloutDate: result.effectiveDate || pulloutDate }]);
-        if (result.bumped && result.message) bumpedNames.push(name);
+        if (result.bumped && result.message) {
+          bumpedNames.push(name);
+          conflictNotes.push(result.message);
+        }
+      } else if (result.error) {
+        conflictNotes.push(result.error);
       }
     }
     setBulkAdding(false);
@@ -275,8 +290,8 @@ export default function PublicStudyHallPage() {
     setSearchQuery('');
     setCustomStudentName('');
     setSuccess(true);
-    if (bumpedNames.length > 0) {
-      setBumpedMessage(`${bumpedNames.join(', ')} already requested — moved to next school day.`);
+    if (conflictNotes.length > 0) {
+      setBumpedMessage(conflictNotes.join(' '));
     }
     setTimeout(() => setSuccess(false), 3000);
     setTodayRefreshKey(k => k + 1);
@@ -374,8 +389,9 @@ export default function PublicStudyHallPage() {
             )}
 
             {bumpedMessage && (
-              <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 text-center font-medium">
+              <div role="alert" className="mb-4 p-3 bg-amber-50 border border-amber-300 rounded-xl text-sm text-amber-900 text-center font-semibold">
                 ⚠️ {bumpedMessage}
+                <button type="button" onClick={() => setBumpedMessage('')} className="ml-2 underline text-xs font-medium">Dismiss</button>
               </div>
             )}
 
