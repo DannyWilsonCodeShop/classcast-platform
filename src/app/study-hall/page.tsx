@@ -46,7 +46,9 @@ export default function PublicStudyHallPage() {
   // Multi-select "chips": students queued to be added together (like an email To: field)
   const [selectedStudents, setSelectedStudents] = useState<StudentResult[]>([]);
   const [lastReservedDate, setLastReservedDate] = useState('');
-  const [bumpedMessage, setBumpedMessage] = useState('');
+  // Per-student outcome of the last request/batch. Conflicts are never moved: the teacher picks the suggested day.
+  type BookingResult = { name: string; ok: boolean; message?: string; nextAvailableDate?: string };
+  const [results, setResults] = useState<BookingResult[]>([]);
   const [myRequests, setMyRequests] = useState<Array<{ studentName: string; pulloutDate: string }>>([]);
 
   // Today's list state
@@ -147,16 +149,17 @@ export default function PublicStudyHallPage() {
     setSelectedStudents(prev => prev.filter(s => s.name !== name));
   };
 
-  const submitSingleStudent = useCallback(async (studentName: string): Promise<{ success: boolean; bumped?: boolean; message?: string; error?: string; effectiveDate?: string }> => {
+  const submitSingleStudent = useCallback(async (studentName: string, dateOverride?: string): Promise<{ success: boolean; error?: string; effectiveDate?: string; nextAvailableDate?: string }> => {
     const teacher = getEffectiveTeacher();
-    if (!studentName || !pulloutDate || !teacher) return { success: false };
+    const date = dateOverride || pulloutDate;
+    if (!studentName || !date || !teacher) return { success: false };
     try {
       const res = await fetch('/api/study-hall', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           studentName,
-          pulloutDate,
+          pulloutDate: date,
           requestedBy: 'public_' + teacher.toLowerCase().replace(/\s+/g, '_'),
           requestedByName: teacher,
           reason,
@@ -166,15 +169,26 @@ export default function PublicStudyHallPage() {
       const data = await res.json();
       return {
         success: data.success,
-        bumped: data.bumped,
-        message: data.message,
         error: data.error,
         effectiveDate: data.pullout?.pulloutDate,
+        nextAvailableDate: data.nextAvailableDate,
       };
     } catch { return { success: false }; }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pulloutDate, teacherName, customTeacher, reason]);
 
+  // Teacher clicked a suggested day: submit that one student for exactly that date.
+  const requestInstead = async (name: string, date: string) => {
+    const result = await submitSingleStudent(name, date);
+    if (result.success) {
+      setLastReservedDate(date);
+      setMyRequests(prev => [...prev, { studentName: name, pulloutDate: date }]);
+      setResults(prev => prev.map(r => r.name === name ? { name, ok: true } : r));
+      setTodayRefreshKey(k => k + 1);
+    } else {
+      setResults(prev => prev.map(r => r.name === name ? { name, ok: false, message: result.error || 'Could not add this student.', nextAvailableDate: result.nextAvailableDate } : r));
+    }
+  };
   const handleBulkPaste = useCallback(async (text: string) => {
     const names = text.split(',').map(n => n.trim()).filter(n => n.length >= 2);
     if (names.length < 2) return false;
@@ -184,11 +198,9 @@ export default function PublicStudyHallPage() {
 
     setBulkAdding(true);
     setBulkCount(0);
-    setBumpedMessage('');
+    setResults([]);
     let added = 0;
-    const bumpedNames: string[] = [];
-    const conflictNotes: string[] = [];
-
+    const batch: BookingResult[] = [];
     for (const name of names) {
       const result = await submitSingleStudent(name);
       if (result.success) {
@@ -196,22 +208,16 @@ export default function PublicStudyHallPage() {
         setBulkCount(added);
         setLastReservedDate(result.effectiveDate || pulloutDate);
         setMyRequests(prev => [...prev, { studentName: name, pulloutDate: result.effectiveDate || pulloutDate }]);
-        if (result.bumped && result.message) {
-          bumpedNames.push(name);
-          conflictNotes.push(result.message);
-        }
-      } else if (result.error) {
-        conflictNotes.push(result.error);
+        batch.push({ name, ok: true });
+      } else {
+        batch.push({ name, ok: false, message: result.error || 'Could not add this student.', nextAvailableDate: result.nextAvailableDate });
       }
     }
-
     setBulkAdding(false);
     setSearchQuery('');
     setCustomStudentName('');
     setSuccess(true);
-    if (conflictNotes.length > 0) {
-      setBumpedMessage(conflictNotes.join(' '));
-    }
+    setResults(batch);
     setTimeout(() => setSuccess(false), 3000);
     setTodayRefreshKey(k => k + 1);
     return true;
@@ -239,7 +245,7 @@ export default function PublicStudyHallPage() {
     // Single name → keep the simple path
     if (names.length === 1) {
       setSubmitting(true);
-      setBumpedMessage('');
+      setResults([]);
       try {
         const result = await submitSingleStudent(names[0]);
         if (result.success) {
@@ -250,12 +256,11 @@ export default function PublicStudyHallPage() {
           setSearchQuery('');
           setCustomStudentName('');
           setSuccess(true);
-          if (result.bumped && result.message) setBumpedMessage(result.message);
           setTimeout(() => setSuccess(false), 2000);
           setTodayRefreshKey(k => k + 1);
         } else if (result.error) {
           // Persistent banner (not a toast) naming the teacher and date; refresh the list to show the truth.
-          setBumpedMessage(result.error);
+          setResults([{ name: names[0], ok: false, message: result.error, nextAvailableDate: result.nextAvailableDate }]);
           setTodayRefreshKey(k => k + 1);
         }
       } finally { setSubmitting(false); }
@@ -265,10 +270,9 @@ export default function PublicStudyHallPage() {
     // Multiple chips → add them all
     setBulkAdding(true);
     setBulkCount(0);
-    setBumpedMessage('');
+    setResults([]);
     let added = 0;
-    const bumpedNames: string[] = [];
-    const conflictNotes: string[] = [];
+    const batch: BookingResult[] = [];
     for (const name of names) {
       const result = await submitSingleStudent(name);
       if (result.success) {
@@ -276,12 +280,9 @@ export default function PublicStudyHallPage() {
         setBulkCount(added);
         setLastReservedDate(result.effectiveDate || pulloutDate);
         setMyRequests(prev => [...prev, { studentName: name, pulloutDate: result.effectiveDate || pulloutDate }]);
-        if (result.bumped && result.message) {
-          bumpedNames.push(name);
-          conflictNotes.push(result.message);
-        }
-      } else if (result.error) {
-        conflictNotes.push(result.error);
+        batch.push({ name, ok: true });
+      } else {
+        batch.push({ name, ok: false, message: result.error || 'Could not add this student.', nextAvailableDate: result.nextAvailableDate });
       }
     }
     setBulkAdding(false);
@@ -290,9 +291,7 @@ export default function PublicStudyHallPage() {
     setSearchQuery('');
     setCustomStudentName('');
     setSuccess(true);
-    if (conflictNotes.length > 0) {
-      setBumpedMessage(conflictNotes.join(' '));
-    }
+    setResults(batch);
     setTimeout(() => setSuccess(false), 3000);
     setTodayRefreshKey(k => k + 1);
   };
@@ -388,13 +387,28 @@ export default function PublicStudyHallPage() {
               </div>
             )}
 
-            {bumpedMessage && (
-              <div role="alert" className="mb-4 p-3 bg-amber-50 border border-amber-300 rounded-xl text-sm text-amber-900 text-center font-semibold">
-                ⚠️ {bumpedMessage}
-                <button type="button" onClick={() => setBumpedMessage('')} className="ml-2 underline text-xs font-medium">Dismiss</button>
+            {results.length > 0 && (
+              <div role="alert" className="mb-4 p-3 bg-amber-50 border border-amber-300 rounded-xl text-sm text-amber-900">
+                <ul className="space-y-2">
+                  {results.map(r => (
+                    <li key={r.name} className="text-center font-semibold">
+                      {r.ok ? `✓ ${r.name}: booked` : `⚠ ${r.message}`}
+                      {!r.ok && r.nextAvailableDate && (
+                        <div className="mt-1">
+                          <span className="text-xs font-normal">Next available: {formatLongDate(r.nextAvailableDate)}. </span>
+                          <button type="button" onClick={() => requestInstead(r.name, r.nextAvailableDate!)} className="px-3 py-1 bg-amber-600 text-white rounded-lg text-xs font-semibold hover:bg-amber-700">
+                            Request {formatLongDate(r.nextAvailableDate)} instead
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                <div className="text-center mt-2">
+                  <button type="button" onClick={() => setResults([])} className="underline text-xs font-medium">Dismiss</button>
+                </div>
               </div>
             )}
-
             {bulkAdding && (
               <div className="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-700 text-center font-medium">
                 Adding students... ({bulkCount} added so far)

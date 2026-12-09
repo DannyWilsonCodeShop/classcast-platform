@@ -106,16 +106,12 @@ export async function POST(request: NextRequest) {
     // One reservation per student per date across all teachers: checked and written atomically.
     const result = await createReservation(docClient, { studentName, studentId, pulloutDate, requestedBy, requestedByName, reason, teamId });
     if (!result.ok) {
-      return NextResponse.json({ success: false, error: result.message, conflicts: result.conflicts, conflict: result.conflicts[result.conflicts.length - 1] }, { status: 409 });
+      if (result.status === 400) {
+        return NextResponse.json({ success: false, error: result.message }, { status: 400 });
+      }
+      return NextResponse.json({ success: false, error: result.message, conflict: result.conflict, nextAvailableDate: result.nextAvailableDate }, { status: 409 });
     }
-    return NextResponse.json({
-      success: true,
-      pullout: result.pullout,
-      bumped: result.bumped,
-      originalDate: result.originalDate,
-      conflicts: result.conflicts,
-      message: result.message,
-    }, { status: 201 });
+    return NextResponse.json({ success: true, pullout: result.pullout }, { status: 201 });
   } catch (error) {
     console.error('Error creating pullout:', error);
     return NextResponse.json({ success: false, error: 'Failed to create pullout request' }, { status: 500 });
@@ -137,7 +133,7 @@ export async function PUT(request: NextRequest) {
     }
     const result = await updateReservation(docClient, { pulloutId, pulloutDate, studentName, studentId });
     if (!result.ok) {
-      return NextResponse.json({ success: false, error: result.message, conflict: result.conflict }, { status: result.notFound ? 404 : 409 });
+      return NextResponse.json({ success: false, error: result.message, conflict: result.conflict }, { status: result.notFound ? 404 : result.invalidDate ? 400 : 409 });
     }
     return NextResponse.json({ success: true, pullout: result.pullout });
   } catch (error) {

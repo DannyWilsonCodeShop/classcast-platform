@@ -4,6 +4,7 @@ jest.mock('@aws-sdk/lib-dynamodb', () => {
   return { ScanCommand: mk('ScanCommand'), GetCommand: mk('GetCommand'), TransactWriteCommand: mk('TransactWriteCommand') };
 });
 
+import { stepSchoolDay } from '../studyHallDates';
 import {
   createReservation,
   updateReservation,
@@ -11,7 +12,8 @@ import {
   normalizeName,
   sameStudent,
   lockIdsFor,
-  resolveConflict,
+  findNextAvailableDate,
+  notSchoolDayMessage,
   isLockId,
 } from '../studyHallReservations';
 
@@ -77,48 +79,86 @@ describe('matching / normalization', () => {
   });
 });
 
+const rowsOf = (c: ReturnType<typeof makeClient>) => [...c.table.values()].filter(i => !isLockId(i.pulloutId));
+
 describe('createReservation', () => {
-  it('second teacher requesting the same student/date is moved to the next day and names the first teacher', async () => {
+  it('books exactly the requested date and writes the row plus its lock', async () => {
     const c = makeClient();
     const a = await createReservation(c, req());
-    expect(a.ok && a.bumped).toBe(false);
-    const b = await createReservation(c, req({ requestedBy: 't2', requestedByName: 'Mr. Jones' }));
-    expect(b.ok).toBe(true);
-    if (!b.ok) return;
-    expect(b.bumped).toBe(true);
-    expect(b.pullout.pulloutDate).toBe('2026-11-19');
-    expect(b.conflicts).toEqual([{ date: '2026-11-18', teacher: 'Ms. Smith' }]);
-    expect(b.message).toContain('Ms. Smith');
-    expect(b.message).toContain('2026-11-18');
+    expect(a.ok).toBe(true);
+    if (!a.ok) return;
+    expect(a.pullout.pulloutDate).toBe('2026-11-18');
+    expect(c.table.size).toBe(2);
+  });
+
+  it('second teacher is blocked with 409 naming the first teacher and date; no row is created', async () => {
+    const c = makeClient();
+    await createReservation(c, req({ studentName: 'Eulos Hunter', pulloutDate: '2026-12-10', requestedByName: 'Mr. Wilson' }));
+    const before = c.table.size;
+    const b = await createReservation(c, req({ studentName: 'Eulos Hunter', pulloutDate: '2026-12-10', requestedBy: 't2', requestedByName: 'Mr. Jones' }));
+    expect(b.ok).toBe(false);
+    if (b.ok) return;
+    expect(b.status).toBe(409);
+    if (b.status !== 409) return;
+    expect(b.message).toBe('Eulos Hunter is already booked by Mr. Wilson for Thursday, December 10.');
+    expect(b.conflict).toEqual({ date: '2026-12-10', teacher: 'Mr. Wilson' });
+    expect(c.table.size).toBe(before);
+    expect(rowsOf(c)).toHaveLength(1);
+    expect(rowsOf(c)[0].pulloutDate).toBe('2026-12-10');
   });
 
   it('treats name variants as the same student', async () => {
     const c = makeClient();
     await createReservation(c, req({ studentName: 'Ana Lopez' }));
     const b = await createReservation(c, req({ studentName: '  ana   LOPEZ ', requestedBy: 't2', requestedByName: 'Mr. Jones' }));
-    expect(b.ok && b.bumped).toBe(true);
+    expect(b.ok).toBe(false);
   });
 
-  it('re-checks the bumped date and keeps moving until a free school day (skips weekend)', async () => {
+  it('suggests the next available day, skipping weekends and days already booked, without reserving it', async () => {
     const c = makeClient();
     await createReservation(c, req({ pulloutDate: '2026-11-19' })); // Thu
-    await createReservation(c, req({ pulloutDate: '2026-11-20', requestedByName: 'Mr. Jones' })); // Fri
+    await createReservation(c, req({ pulloutDate: '2026-11-20' })); // Fri
     const r = await createReservation(c, req({ pulloutDate: '2026-11-19', requestedBy: 't3', requestedByName: 'Mrs. Kim' }));
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.pullout.pulloutDate).toBe('2026-11-23'); // Monday
-    expect(r.conflicts.map(x => x.date)).toEqual(['2026-11-19', '2026-11-20']);
-    // never two rows for the student on one date
-    const rows = [...c.table.values()].filter(i => !isLockId(i.pulloutId));
-    const dates = rows.map(i => i.pulloutDate);
-    expect(new Set(dates).size).toBe(dates.length);
+    expect(r.ok).toBe(false);
+    if (r.ok || r.status !== 409) throw new Error('expected 409');
+    expect(r.nextAvailableDate).toBe('2026-11-23'); // Monday: Fri booked, weekend skipped
+    expect(rowsOf(c).map(i => i.pulloutDate).sort()).toEqual(['2026-11-19', '2026-11-20']);
   });
 
-  it('concurrent requests: the conditional lock lets only one win the date', async () => {
+  it('omits nextAvailableDate when nothing is free within the look-ahead', async () => {
     const c = makeClient();
-    // Both scans see an empty day, then both try to write.
+    let d = '2026-11-18';
+    const dates: string[] = [d];
+    for (let i = 0; i < 20; i++) { d = stepSchoolDay(d, 1); dates.push(d); }
+    for (const date of dates) await createReservation(c, req({ pulloutDate: date }));
+    const r = await createReservation(c, req({ requestedBy: 't2', requestedByName: 'Mr. Jones' }));
+    if (r.ok || r.status !== 409) throw new Error('expected 409');
+    expect(r.nextAvailableDate).toBeUndefined();
+  });
+
+  it('findNextAvailableDate matches by studentId and ignores other students', async () => {
+    const c = makeClient();
+    await createReservation(c, req({ studentName: 'Ana L', studentId: '7', pulloutDate: '2026-11-19' }));
+    await createReservation(c, req({ studentName: 'Someone Else', pulloutDate: '2026-11-19' }));
+    expect(await findNextAvailableDate(c, { studentName: 'Ana Lopez', studentId: '7' }, '2026-11-18')).toBe('2026-11-20');
+  });
+
+  it('rejects a weekend date with a 400 and creates nothing', async () => {
+    const c = makeClient();
+    const r = await createReservation(c, req({ pulloutDate: '2026-12-12' }));
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.status).toBe(400);
+    expect(r.message).toBe('December 12 is a Saturday. Choose a school day.');
+    expect(notSchoolDayMessage('2026-12-13')).toBe('December 13 is a Sunday. Choose a school day.');
+    expect(c.table.size).toBe(0);
+  });
+
+  it('concurrent requests: the loser of the lock race gets the 409 and nothing is moved', async () => {
+    const c = makeClient();
     const realSend = c.send.getMockImplementation()!;
     let scans = 0;
+    // Both first scans see an empty day, then both try to write.
     c.send.mockImplementation(async (cmd: any) => {
       if (cmd.constructor.name === 'ScanCommand' && scans++ < 2) return { Items: [] };
       return realSend(cmd);
@@ -127,13 +167,24 @@ describe('createReservation', () => {
       createReservation(c, req({ requestedByName: 'Ms. Smith' })),
       createReservation(c, req({ requestedBy: 't2', requestedByName: 'Mr. Jones' })),
     ]);
-    const dates = [a, b].map(r => (r.ok ? r.pullout.pulloutDate : ''));
-    expect(new Set(dates).size).toBe(2);
-    expect(dates).toContain('2026-11-18');
+    const results = [a, b];
+    expect(results.filter(r => r.ok)).toHaveLength(1);
+    const loser = results.find(r => !r.ok)!;
+    if (loser.ok || loser.status !== 409) throw new Error('expected 409');
+    expect(loser.nextAvailableDate).toBe('2026-11-19');
+    expect(rowsOf(c)).toHaveLength(1);
+    expect(rowsOf(c)[0].pulloutDate).toBe('2026-11-18');
   });
 
-  it('blocks instead of bumping when resolveConflict says so', () => {
-    expect(resolveConflict('2026-11-20')).toEqual({ action: 'bump', date: '2026-11-23' });
+  it('bulk: a conflict for one student does not stop the others (caller loops createReservation)', async () => {
+    const c = makeClient();
+    await createReservation(c, req({ studentName: 'Bo Chen', requestedByName: 'Mr. Wilson' }));
+    const out = [];
+    for (const name of ['Ana Lopez', 'Bo Chen', 'Cy Diaz']) {
+      out.push(await createReservation(c, req({ studentName: name, requestedBy: 't2', requestedByName: 'Mr. Jones' })));
+    }
+    expect(out.map(r => r.ok)).toEqual([true, false, true]);
+    expect(rowsOf(c)).toHaveLength(3);
   });
 });
 
@@ -150,6 +201,17 @@ describe('updateReservation / deleteReservation', () => {
     expect(c.table.get(mine.pullout.pulloutId).pulloutDate).toBe('2026-11-18');
   });
 
+  it('edit onto a weekend is rejected instead of moved to Monday', async () => {
+    const c = makeClient();
+    const a = await createReservation(c, req());
+    if (!a.ok) throw new Error('setup');
+    const r = await updateReservation(c, { pulloutId: a.pullout.pulloutId, pulloutDate: '2026-11-21' });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.invalidDate).toBe(true);
+    expect(c.table.get(a.pullout.pulloutId).pulloutDate).toBe('2026-11-18');
+  });
+
   it('edit to a free date moves the reservation and its locks; the old date is free again', async () => {
     const c = makeClient();
     const a = await createReservation(c, req());
@@ -157,7 +219,7 @@ describe('updateReservation / deleteReservation', () => {
     const r = await updateReservation(c, { pulloutId: a.pullout.pulloutId, pulloutDate: '2026-11-19' });
     expect(r.ok).toBe(true);
     const b = await createReservation(c, req({ requestedBy: 't2', requestedByName: 'Mr. Jones' }));
-    expect(b.ok && b.bumped).toBe(false);
+    expect(b.ok).toBe(true);
   });
 
   it('delete releases the lock so the student can be re-booked the same day', async () => {
@@ -167,6 +229,6 @@ describe('updateReservation / deleteReservation', () => {
     await deleteReservation(c, a.pullout.pulloutId);
     expect(c.table.size).toBe(0);
     const b = await createReservation(c, req({ requestedBy: 't2', requestedByName: 'Mr. Jones' }));
-    expect(b.ok && b.bumped).toBe(false);
+    expect(b.ok).toBe(true);
   });
 });

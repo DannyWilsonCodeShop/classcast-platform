@@ -43,6 +43,7 @@ export default function StudyHallPage() {
   useEffect(() => { setPulloutDateState(readSessionReserveDate()); }, []);
   const [confirmation, setConfirmation] = useState('');
   const [conflictMessage, setConflictMessage] = useState('');
+  const [nextAvailableDate, setNextAvailableDate] = useState('');
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -213,6 +214,7 @@ export default function StudyHallPage() {
     if (!selectedStudent || !pulloutDate || !user?.id) return;
     setSubmitting(true);
     setConflictMessage('');
+    setNextAvailableDate('');
     setConfirmation('');
     try {
       const res = await fetch('/api/study-hall', {
@@ -232,9 +234,9 @@ export default function StudyHallPage() {
       if (!data.success) {
         // Persistent banner naming the teacher and date; refresh so the list shows the truth.
         setConflictMessage(data.error || 'Could not add this student.');
+        setNextAvailableDate(data.nextAvailableDate || '');
         fetchMyRequests();
       } else {
-        if (data.bumped && data.message) setConflictMessage(data.message);
         setConfirmation(`${selectedStudent.name} reserved for ${formatLongDate(data.pullout?.pulloutDate || pulloutDate)}`);
         setSelectedStudent(null);
         setSearchQuery('');
@@ -409,7 +411,18 @@ export default function StudyHallPage() {
             {conflictMessage && (
               <div role="alert" className="mb-2 p-3 bg-amber-50 border border-amber-300 rounded-xl text-sm text-amber-900 text-center font-semibold">
                 ⚠ {conflictMessage}
-                <button type="button" onClick={() => setConflictMessage('')} className="ml-2 underline text-xs font-medium">Dismiss</button>
+                <button type="button" onClick={() => { setConflictMessage(''); setNextAvailableDate(''); }} className="ml-2 underline text-xs font-medium">Dismiss</button>
+                {nextAvailableDate && (
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={() => { setPulloutDate(nextAvailableDate); setConflictMessage(''); setNextAvailableDate(''); }}
+                      className="px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-semibold hover:bg-amber-700"
+                    >
+                      Request {formatLongDate(nextAvailableDate)} instead
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             {confirmation && (

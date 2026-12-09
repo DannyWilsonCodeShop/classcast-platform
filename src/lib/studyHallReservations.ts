@@ -1,5 +1,5 @@
 import { GetCommand, ScanCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
-import { ensureSchoolDay, stepSchoolDay } from '@/lib/studyHallDates';
+import { isWeekend, stepSchoolDay, formatLongDate } from '@/lib/studyHallDates';
 
 export const PULLOUTS_TABLE = 'classcast-study-hall-pullouts';
 
@@ -73,18 +73,28 @@ export function findConflict(rows: any[], student: { studentName?: string; stude
 
 export interface ConflictInfo { date: string; teacher: string; }
 
-/**
- * THE conflict policy. Today: move the student to the next school day (caller re-checks that day).
- * To switch to "block with an error", change this to `return { action: 'block' }`.
- */
-export function resolveConflict(date: string): { action: 'bump'; date: string } | { action: 'block' } {
-  return { action: 'bump', date: stepSchoolDay(date, 1) };
-}
-
 const teacherOf = (row: any): string => (row?.requestedByName || '').trim() || 'another teacher';
 
 export function conflictMessage(studentName: string, c: ConflictInfo): string {
-  return `${studentName} is already reserved for ${c.date} by ${c.teacher}.`;
+  return `${studentName} is already booked by ${c.teacher} for ${formatLongDate(c.date)}.`;
+}
+
+/** Message for a requested date that is not a school day (never moved silently). */
+export function notSchoolDayMessage(date: string): string {
+  const [weekday, rest] = formatLongDate(date).split(', '); // "Saturday", "December 12"
+  return `${rest} is a ${weekday}. Choose a school day.`;
+}
+
+const LOOKAHEAD_SCHOOL_DAYS = 20;
+
+/** First school day after `date` (within a bounded look-ahead) on which the student has no reservation. Never reserves it. */
+export async function findNextAvailableDate(client: DocClientLike, student: { studentName?: string; studentId?: string }, date: string): Promise<string | undefined> {
+  let d = date;
+  for (let i = 0; i < LOOKAHEAD_SCHOOL_DAYS; i++) {
+    d = stepSchoolDay(d, 1);
+    if (!findConflict(await listReservationsForDate(client, d), student)) return d;
+  }
+  return undefined;
 }
 
 function isConditionFailure(err: any): boolean {
@@ -124,75 +134,58 @@ export interface CreateInput {
 }
 
 export type CreateResult =
-  | { ok: true; pullout: any; bumped: boolean; originalDate?: string; conflicts: ConflictInfo[]; message?: string }
-  | { ok: false; conflicts: ConflictInfo[]; message: string };
-
-const MAX_DAYS = 60;
+  | { ok: true; pullout: any }
+  | { ok: false; status: 400; message: string }
+  | { ok: false; status: 409; conflict: ConflictInfo; message: string; nextAvailableDate?: string };
 
 /**
- * Atomic create. Each attempt reads every row for the date, then writes the reservation and its lock
- * item(s) in ONE DynamoDB transaction; the locks are conditional puts (attribute_not_exists), so if a
- * concurrent request for the same student/date wins the race the transaction is cancelled and we
- * re-check (and, per resolveConflict, move on). A deterministic lock key per student+date was chosen
- * over a conditional put on pulloutId because the table key is the random pulloutId, and a
- * transaction keeps the lock and the row from ever diverging.
+ * Atomic create for exactly the requested date (never moved). Reads every row for the date, then writes
+ * the reservation and its lock item(s) in ONE DynamoDB transaction; the locks are conditional puts
+ * (attribute_not_exists), so a concurrent request that loses the race is cancelled and gets the same
+ * 409 as a normal conflict. A deterministic lock key per student+date was chosen over a conditional put
+ * on pulloutId because the table key is the random pulloutId, and a transaction keeps the lock and the
+ * row from ever diverging. On conflict nothing is written; the first free school day is only suggested.
  */
 export async function createReservation(client: DocClientLike, input: CreateInput): Promise<CreateResult> {
-  let date = ensureSchoolDay(input.pulloutDate);
-  const originalDate = date;
-  const conflicts: ConflictInfo[] = [];
+  const date = input.pulloutDate;
+  if (isWeekend(date)) return { ok: false, status: 400, message: notSchoolDayMessage(date) };
   const student = { studentName: input.studentName, studentId: input.studentId };
 
-  for (let i = 0; i < MAX_DAYS; i++) {
-    const rows = await listReservationsForDate(client, date);
-    let conflict = findConflict(rows, student);
-
-    if (!conflict) {
-      const now = new Date().toISOString();
-      const pullout = {
-        pulloutId: `po_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-        studentName: input.studentName,
-        studentId: input.studentId || '',
-        pulloutDate: date,
-        requestedBy: input.requestedBy,
-        requestedByName: input.requestedByName || '',
-        reason: input.reason || '',
-        teamId: input.teamId || '',
-        status: 'pending',
-        createdAt: now,
-      };
-      try {
-        await client.send(new TransactWriteCommand({
-          TransactItems: [
-            ...lockIdsFor(student, date).map(id => lockPut(id, pullout.pulloutId, now)),
-            { Put: { TableName: PULLOUTS_TABLE, Item: pullout } },
-          ],
-        }));
-        const bumped = date !== originalDate;
-        const message = bumped
-          ? `${conflicts.map(c => conflictMessage(input.studentName, c)).join(' ')} Reserved for the next free school day (${date}) instead.`
-          : undefined;
-        return { ok: true, pullout, bumped, originalDate: bumped ? originalDate : undefined, conflicts, message };
-      } catch (err) {
-        if (!isConditionFailure(err)) throw err;
-        // A concurrent request took a lock. Find who holds it.
-        const lockRows = await listReservationsForDate(client, date);
-        conflict = findConflict(lockRows, student);
-        if (!conflict) {
-          const holder = await getLockHolder(client, lockIdsFor(student, date));
-          conflict = holder || { requestedByName: '' };
-        }
-      }
+  let conflict = findConflict(await listReservationsForDate(client, date), student);
+  if (!conflict) {
+    const now = new Date().toISOString();
+    const pullout = {
+      pulloutId: `po_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      studentName: input.studentName,
+      studentId: input.studentId || '',
+      pulloutDate: date,
+      requestedBy: input.requestedBy,
+      requestedByName: input.requestedByName || '',
+      reason: input.reason || '',
+      teamId: input.teamId || '',
+      status: 'pending',
+      createdAt: now,
+    };
+    try {
+      await client.send(new TransactWriteCommand({
+        TransactItems: [
+          ...lockIdsFor(student, date).map(id => lockPut(id, pullout.pulloutId, now)),
+          { Put: { TableName: PULLOUTS_TABLE, Item: pullout } },
+        ],
+      }));
+      return { ok: true, pullout };
+    } catch (err) {
+      if (!isConditionFailure(err)) throw err;
+      // A concurrent request took a lock. Find who holds it.
+      conflict = findConflict(await listReservationsForDate(client, date), student)
+        || await getLockHolder(client, lockIdsFor(student, date))
+        || { requestedByName: '' };
     }
-
-    conflicts.push({ date, teacher: teacherOf(conflict) });
-    const decision = resolveConflict(date);
-    if (decision.action === 'block') {
-      return { ok: false, conflicts, message: conflictMessage(input.studentName, conflicts[conflicts.length - 1]) };
-    }
-    date = decision.date;
   }
-  throw new Error('No free school day found for student');
+
+  const info = { date, teacher: teacherOf(conflict) };
+  const nextAvailableDate = await findNextAvailableDate(client, student, date);
+  return { ok: false, status: 409, conflict: info, message: conflictMessage(input.studentName, info), nextAvailableDate };
 }
 
 async function getLockHolder(client: DocClientLike, lockIds: string[]): Promise<any | undefined> {
@@ -210,16 +203,17 @@ export interface UpdateInput { pulloutId: string; pulloutDate?: string; studentN
 
 export type UpdateResult =
   | { ok: true; pullout: any }
-  | { ok: false; notFound?: true; conflict?: ConflictInfo; message: string };
+  | { ok: false; notFound?: true; invalidDate?: true; conflict?: ConflictInfo; message: string };
 
-/** Edit/move: changing the date or student must pass the same one-per-student-per-day rule (blocks, never bumps). */
+/** Edit/move: changing the date or student must pass the same one-per-student-per-day rule (blocks, never moves). */
 export async function updateReservation(client: DocClientLike, input: UpdateInput): Promise<UpdateResult> {
   const existing = (await client.send(new GetCommand({ TableName: PULLOUTS_TABLE, Key: { pulloutId: input.pulloutId } })))?.Item;
   if (!existing || isLockId(existing.pulloutId)) return { ok: false, notFound: true, message: 'Reservation not found' };
 
+  if (input.pulloutDate && isWeekend(input.pulloutDate)) return { ok: false, invalidDate: true, message: notSchoolDayMessage(input.pulloutDate) };
   const next = {
     ...existing,
-    pulloutDate: input.pulloutDate ? ensureSchoolDay(input.pulloutDate) : existing.pulloutDate,
+    pulloutDate: input.pulloutDate || existing.pulloutDate,
     studentName: input.studentName ?? existing.studentName,
     studentId: input.studentId ?? existing.studentId,
   };
